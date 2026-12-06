@@ -10,12 +10,15 @@ import json
 import socket
 import sys
 import threading
+import time
 
-help_script = """Input format: 'python client.py -i <host name> -p <port num>'
+help_script = """Input format: 'python client.py -i <host name> -p <port num> -t <token path>'
 
 -i <host name>: name of host for server (e.g. server.smith.edu)
 
 -p <port num>: number of port server is hosted on (e.g. 8080)
+
+-t <token path>: where token is stored for reconnection (e.g. player1.token)
 """
 
 instructions = """Instructions:
@@ -37,6 +40,87 @@ Commands:
 - 'quit' to exit the game.
 """
 
+TOKEN_FILE = ""
+socket_lock = threading.Lock()
+current_socket = None
+session_token = None
+
+
+class FreshSessionRequired(Exception):
+    """Indicate new session is needed."""
+    pass
+
+
+def load_token():
+    """Load session token from file."""
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def save_token(token):
+    """Save session token to file."""
+    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+        f.write(token)
+
+
+def connection_handshake(server_ip, server_port):
+    """Connect and perform welcome handshake."""
+    global current_socket, session_token
+
+    client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+    try:
+        client_socket.connect((server_ip, server_port))
+        send_json(client_socket, 
+                  {"type": "handshake", "token": session_token})
+
+        buffer = b""
+        while b"\n" not in buffer:
+            data = client_socket.recv(4096)
+            if not data:
+                raise ConnectionError("[ERROR] Server disconnected during handshake")
+            buffer += data
+
+        line, remainder = buffer.split(b"\n", 1)
+        response = json.loads(line.decode("utf-8"))
+
+        if response.get("type") == "error":
+            if response.get("code") == "invalid_token":
+                session_token = None
+                try:
+                    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+                        f.write("")
+                except OSError:
+                    pass
+                raise FreshSessionRequired(response.get("message", ""))
+            raise ConnectionError(response.get("message", "Handshake rejected"))
+
+        if response.get("type") != "welcome" or not response.get("token"):
+            raise ValueError("[ERROR] Invalid welcome message from server")
+
+        session_token = response["token"]
+        save_token(session_token)
+
+        with socket_lock:
+            current_socket = client_socket
+
+        return client_socket, remainder
+
+    except Exception:
+        client_socket.close()
+        raise
+
+
+def use_current_socket(data):
+    with socket_lock:
+        socket = current_socket
+        if socket is None:
+            raise ConnectionError("[ERROR] No active socket connection")
+        send_json(socket, data)
+
 
 def send_json(client_socket, data):
     """Send NDJSON message to server."""
@@ -44,82 +128,112 @@ def send_json(client_socket, data):
     client_socket.sendall(message)
 
 
-def receive_json(client_socket):
+def receive_json(server_ip, server_port):
     """Parse NDJSON message from server and inform client appropriately."""
-    buffer = b""
+    global current_socket
+
+    retry_started = None
 
     while True:
-        # Obtain and process NDJSON data
-        data = client_socket.recv(4096)
-        if not data:
-            print("[DISCONNECT] Server has disconnected")
-            return
+        try:
+            socket, buffer = connection_handshake(server_ip, server_port)
+            retry_started = None
+            print("[CONNECTED] Session joined")
 
-        buffer += data
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
-            if not line.strip():
-                continue
+            while True:
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if line.strip():
+                        process_message(json.loads(line.decode("utf-8")))
 
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except json.JSONDecodeError:
-                print("[ERROR] Received invalid JSON from server")
-                continue
+                data = socket.recv(4096)
+                if not data:
+                    raise ConnectionError("[ERROR] Server disconnected")
+                buffer += data
 
-            # Determine correct response to parsed message
-            type = message.get("type")
+        except FreshSessionRequired:
+            continue
+        except (OSError, ConnectionError, ValueError, json.JSONDecodeError):
+            with socket_lock:
+                old_socket = current_socket
+                current_socket = None
 
-            if type == "player":
-                print(f"\n[ASSIGNMENT] You are the {message['player']}")
-            elif type == "role":
-                print(f"[ROLE] The Guesser is a {message['role']}")
-            elif type == "question_options":
-                print("\n[QUESTIONS] Choose a question to ask:")
-                for option in message["options"]:
-                    print(f" {option['id']}: {option['text']}")
-                print("Type: 'ask <question-id>'")
-            elif type == "question":
-                print(f"\n[ASK] The Guesser asks: {message['text']}")
-                print("Reply with: 'answer yes' or 'answer no'")
-            elif type == "answer":
-                print(f"[INFORM] The Informer replied: {message['answer']}")
-            elif type == "guess_result":
-                print(f"[GUESS] {message['result']}")
-            elif type == "score_update":
-                print(f"[SCORE UPDATE] Your current score "
-                      f"is: {message['score']}")
-            elif type == "round_over":
-                print(f"[ROUND OVER] The round is over. "
-                      f"The Guesser was a {message['role']} "
-                      f"and the result was {message['result']}.")
-            elif type == "tiebreaker":
-                print("\n[DRAW] Guess the server's role.")
-                print("Clues:")
-                for clue in message["clues"]:
-                    print(f" - {clue}")
-                print("You have 60 seconds; "
-                      "if neither player guesses correctly, "
-                      "the server picks another role.")
-            elif type == "game_over":
-                print(f"[GAME OVER] {message['message']}.")
-                print(f"[FINAL SCORE] Your score: {message['score']}")
+            if old_socket is not None:
+                try:
+                    old_socket.close()
+                except OSError:
+                    pass
+
+            if retry_started is None:
+                retry_started = time.monotonic()
+
+            if time.monotonic() - retry_started >= 60:
+                print("[ERROR] Reconnect window expired. Start the client again.")
                 return
-            elif type == "error":
-                print(f"[ERROR] {message['message']}")
+
+            print("[DISCONNECTED] Retrying; reconnection window is 60 seconds...")
+            time.sleep(1)
+
+
+def process_message(message):
+    """Process a message from the server."""
+    # Determine correct response to parsed message
+    type = message.get("type")
+
+    if type == "player":
+        print(f"\n[ASSIGNMENT] You are the {message['player']}")
+    elif type == "role":
+        print(f"[ROLE] The Guesser is a {message['role']}")
+    elif type == "question_options":
+        print("\n[QUESTIONS] Choose a question to ask:")
+        for option in message["options"]:
+            print(f" {option['id']}: {option['text']}")
+        print("Type: 'ask <question-id>'")
+    elif type == "question":
+        print(f"\n[ASK] The Guesser asks: {message['text']}")
+        print("Reply with: 'answer yes' or 'answer no'")
+    elif type == "answer":
+        print(f"[INFORM] The Informer replied: {message['answer']}")
+    elif type == "guess_result":
+        print(f"[GUESS] {message['result']}")
+    elif type == "score_update":
+        print(f"[SCORE UPDATE] Your current score "
+                f"is: {message['score']}")
+    elif type == "round_over":
+        print(f"[ROUND OVER] The round is over. "
+                f"The Guesser was a {message['role']} "
+                f"and the result was {message['result']}.")
+    elif type == "tiebreaker_start":
+        print("\n[DRAW] Guess the server's role.")
+        print("Clues:")
+        for clue in message["clues"]:
+            print(f" - {clue}")
+        print("You have 60 seconds; "
+                "if neither player guesses correctly, "
+                "the server picks another role.")
+    elif type == "game_over":
+        print(f"[GAME OVER] {message['message']}.")
+        print(f"[FINAL SCORE] Your score: {message['score']}")
+        return
+    elif type == "opponent_disconnected":
+        seconds = message.get("grace_seconds", 60)
+        print(f"\n[DISCONNECTED] The other client disconnected."
+              f"Waiting up to {seconds} seconds for reconnection")
+    elif type == "opponent_reconnected":
+        print(f"\n[RECONNECTED] The other client reconnected; game resumed.")
+    elif type == "error":
+        print(f"[ERROR] {message['message']}")
 
 
 def set_up_clients(server_ip, server_port):
     """Establish client threads and basic behavior."""
-    client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    print(f"[CONNECT] Attempting to connect"
-          f"to server at {server_ip}:{server_port}...")
-    client_socket.connect((server_ip, server_port))
+    global session_token
+    session_token = load_token()
     print("[LOBBY JOIN] Successfully joined the lobby")
 
     threading.Thread(
         target=receive_json,
-        args=(client_socket,),
+        args=(server_ip, server_port),
         daemon=True
     ).start()
 
@@ -142,43 +256,58 @@ def set_up_clients(server_ip, server_port):
         command = command.lower()
         value = value.strip()
 
-        if command == "ask" and value:
-            send_json(client_socket,
-                      {"type": "ask", "question": value, })
-        elif command == "guess" and value:
-            send_json(client_socket,
-                      {"type": "guess", "guess": value, })
-        elif command == "answer" and value.lower() in ("yes", "no"):
-            send_json(client_socket,
-                      {"type": "answer", "answer": value.lower(), })
-        else:
-            print("[ERROR] Invalid command. "
-                  "Please use 'ask <question-id> or "
-                  "'guess <role>' if you are Guesser, "
-                  "'answer <yes/no>' if you are Informer, "
-                  "or 'quit' to exit the game.")
+        try:
+            if command == "ask" and value:
+                use_current_socket({"type": "ask", "question": value, })
+            elif command == "guess" and value:
+                use_current_socket({"type": "guess", "guess": value, })
+            elif command == "answer" and value.lower() in ("yes", "no"):
+                use_current_socket({"type": "answer", "answer": value.lower(), })
+            else:
+                print("[ERROR] Invalid command. "
+                    "Please use 'ask <question-id> or "
+                    "'guess <role>' if you are Guesser, "
+                    "'answer <yes/no>' if you are Informer, "
+                    "or 'quit' to exit the game.")
+        except (OSError, ConnectionError):
+            print("[DISCONNECTED] Attempting to reconnect; retrying for 60 seconds...")
+            time.sleep(1)
 
 
 def connect_to_server():
     """Print instructions, connect to server."""
-    if (sys.argv[1] == "-h"):
+    global TOKEN_FILE
+
+    if len(sys.argv) == 2 and sys.argv[1] == "-h":
         print(help_script)
         sys.exit(0)
 
-    if (sys.argv[1] == "-i" and sys.argv[3] == "-p"):
-        try:
-            server_ip = socket.gethostbyname(sys.argv[2])
-        except socket.gaierror:
-            print(f"[ERROR] Unable to resolve DNS hostname '{sys.argv[2]}'.")
-            print("Please check your CISCO router "
-                  "DNS configuration or spelling")
-            sys.exit(1)
+    if len(sys.argv) != 7:
+        print(help_script)
+        sys.exit(1)
+
+    if sys.argv[1] != "-i" or sys.argv[3] != "-p" or sys.argv[5] != "-t":
+        print(help_script)
+        sys.exit(1)
+
+    TOKEN_FILE = sys.argv[6]
+
+    try:
+        server_ip = socket.gethostbyname(sys.argv[2])
+    except socket.gaierror:
+        print(f"[ERROR] Unable to resolve DNS hostname '{sys.argv[2]}'.")
+        print("Please check your CISCO router "
+                "DNS configuration or spelling")
+        sys.exit(1)
+
+    try:
         server_port = int(sys.argv[4])
-        if not (server_port > 1023 and server_port < 65536):
-            print(f"[ERROR] Port not in range 1024-65535.")
-            sys.exit(1)
-    else:
-        print("Unknown input. Please type 'python client.py -h' for help.")
+    except ValueError:
+        print("[ERROR] Port must be a number.")
+        sys.exit(1)
+
+    if not 1024 <= server_port <= 65535:
+        print("[ERROR] Port not in range 1024-65535.")
         sys.exit(1)
 
     set_up_clients(server_ip, server_port)
