@@ -5,9 +5,11 @@ Server waits for two clients.
 Server assigns roles and sends prompts.
 """
 
+from dataclasses import dataclass, field
 import json
 import queue
 import random
+import secrets
 import socket
 import sys
 import threading
@@ -223,21 +225,148 @@ TIE_BREAKER_CLUES = {
     ("man_made", True): "I am man-made.",
 }
 
+active_sessions = {}
+active_sessions_lock = threading.Lock()
 
-def send_json(client_socket, data):
+
+@dataclass(eq=False)
+class ClientSession:
+    """Class to represent a current client session.:"""
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
+    socket: object = None
+    lock: object = field(default_factory=threading.Lock)
+    inbox: object = field(default_factory=queue.Queue)
+    online: bool = True
+    disconnect_time: float = None
+    changed: object = field(default_factory=threading.Condition)
+    game_active: bool = False 
+    opponent: object = None
+
+
+def receive_handshake(socket, max_bytes=8192):
+    """Read and validate client's first NDJSON."""
+    data = bytearray()
+
+    while len(data) < max_bytes:
+        chunk = socket.recv(1)
+        if not chunk:
+            raise ConnectionError("[ERROR] Client disconnected before handshake.")
+        if chunk == b"\n":
+            break
+        data.extend(chunk)
+    else:
+        raise ValueError("[ERROR] Handshake too large.")
+
+    try:
+        message = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("[ERROR] Invalid JSON handshake.") from exc
+
+    if not isinstance(message, dict) or message.get("type") != "handshake":
+        raise ValueError("[ERROR] Expected a handshake.")
+
+    token = message.get("token")
+    if token is not None and not isinstance(token, str):
+        raise ValueError("[ERROR] Handshake is not str or null.")
+
+    return message
+
+
+def reconnect_is_allowed(player):
+    """Allow reconnect only while session window is open."""
+    with player.changed:
+        return (
+            player.game_active
+            and not player.online
+            and player.disconnect_time is not None
+            and time.monotonic() - player.disconnect_time < 60
+        )
+
+
+def attach_socket(player, new_socket):
+    """Replace disconnected socket with new socket."""
+    online = False
+    opponent = None
+
+    with player.changed:
+        if player.online:
+            raise ConnectionError("[ERROR] Player has existing connection.")
+
+        player.socket = new_socket
+        player.online = True
+        online = True
+        player.disconnect_time = None
+        opponent = player.opponent
+        player.changed.notify_all()
+
+        if online:
+            print(f"[RECONNECT] Player {player.token[:8]} reconnected.")
+
+            if opponent is not None:
+                try:
+                    send_json(opponent, 
+                                {"type": "opponent_reconnected", })
+                except (OSError, ConnectionError):
+                    pass
+
+
+def start_player_reader(player, socket):
+    threading.Thread(
+        target=receive_json,
+        args=(player, socket),
+        daemon=True, 
+    ).start()
+
+
+def start_game_for_sessions(players):
+    players[0].opponent = players[1]
+    players[1].opponent = players[0]
+
+    for player in players:
+        with player.changed:
+            player.game_active = True
+
+    threading.Thread(
+        target=handle_client,
+        args=(players.copy(), ),
+        daemon=True, 
+    ).start()
+
+
+def reject_client(client_socket, code, message):
+    try:
+        client_socket.sendall(
+            json.dumps({
+                "type": "error",
+                "code": code,
+                "message": message,
+            }).encode("utf-8") + b"\n"
+        )
+    except OSError:
+        pass
+    finally:
+        try:
+            client_socket.close()
+        except OSError:
+            pass
+
+def send_json(player, data):
     """Send NDJSON data to client with locking for multithreads."""
     message = json.dumps(data).encode("utf-8") + b"\n"
-    with send_locks[client_socket]:
-        client_socket.sendall(message)
+
+    with player.lock:
+        if not player.online or player.socket is None:
+            raise ConnectionError("[ERROR] Player is offline")
+        player.socket.sendall(message)
 
 
-def receive_json(client_socket, inbox, disconnects):
+def receive_json(player, socket):
     """Parse NDJSON from client and monitor disconnections."""
     buffer = b""
 
     try:
         while True:
-            data = client_socket.recv(4096)
+            data = socket.recv(4096)
             if not data:
                 return
 
@@ -245,95 +374,148 @@ def receive_json(client_socket, inbox, disconnects):
             while b"\n" in buffer:
                 line, buffer = buffer.split(b"\n", 1)
                 if line.strip():
-                    inbox.put(json.loads(line.decode("utf-8")))
+                    player.inbox.put(json.loads(line.decode("utf-8")))
     except (OSError, json.JSONDecodeError):
         pass
     finally:
-        disconnects.put(client_socket)
-        print("[DISCONNECT] Client disconnected")
+        opponent = None
+        disconnected = False 
+
+        with player.changed:
+            if player.socket is socket:
+                player.online = False
+                player.disconnect_time = time.monotonic()
+                opponent = player.opponent
+                disconnected = True
+                player.changed.notify_all()
+
+        if disconnected:
+            print(f"[DISCONNECT] Player {player.token[:8]} disconnected.")
+
+            if opponent is not None:
+                try:
+                    send_json(opponent, 
+                              {"type": "opponent_disconnected",
+                              "grace_period": 60, })
+                except (OSError, ConnectionError):
+                    pass
 
 
-def wait_for_message(inbox, deadline, disconnects):
+def wait_for_message(player, deadline, players):
     """Wait for message from client during round, track disconnections."""
-    while time.monotonic() < deadline:
+    paused_at = None
+
+    while True:
+        offline = []
+
+        for participant in players:
+            with participant.changed:
+                is_online = participant.online
+                disconnected_at = participant.disconnect_time
+
+            if not is_online:
+                offline.append((participant, disconnected_at))
+
+        for participant, disconnected_at in offline:
+            since = disconnected_at if disconnected_at is not None else time.monotonic()
+            if time.monotonic() - since >= 60:
+                return "expired", participant
+
+        if offline:
+            if paused_at is None:
+                paused_at = time.monotonic()
+
+            time.sleep(0.1)
+            continue
+
+        if paused_at is not None:
+            deadline += time.monotonic() - paused_at
+            paused_at = None
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "timeout", None
+
         try:
-            disconnected_client = disconnects.get_nowait()
-            return None, disconnected_client
+            return "message", player.inbox.get(timeout=min(remaining, 0.2))
         except queue.Empty:
             pass
 
-        remaining_time = deadline - time.monotonic()
-        try:
-            return inbox.get(timeout=min(remaining_time, 0.2)), None
-        except queue.Empty:
-            continue
 
-    return None, None
-
-
-def play_tiebreaker(clients, inboxes, disconnects):
+def play_tiebreaker(clients):
     """Play tiebreaker round where 
     clients guess server role from three clues.
     """
-    # Choose random role and pick three random clues
-    role = random.choice(list(ROLES.keys()))
-
-    facts = [
-        (attribute, value)
-        for attribute, value in ROLES[role].items()
-        if value is True or attribute in ("type", "class", "size")
-    ]
-
-    clues = [
-        TIE_BREAKER_CLUES[fact]
-        for fact in facts
-        if fact in TIE_BREAKER_CLUES
-    ]
-
-    if len(clues) < 3:
-        raise ValueError(f"[ERROR] Not enough clue text for role {role!r}")
-
-    clues = random.sample(clues, 3)
-
     while True:
-        # Allow both clients to send guess simultaneously
-        for client in clients:
-            send_json(client,
-                      {"type": "tiebreaker",
+        # Choose random role and pick three random clues
+        role = random.choice(list(ROLES.keys()))
+
+        facts = [
+            (attribute, value)
+            for attribute, value in ROLES[role].items()
+            if value is True or attribute in ("type", "class", "size")
+        ]
+
+        clues = [
+            TIE_BREAKER_CLUES[fact]
+            for fact in facts
+            if fact in TIE_BREAKER_CLUES
+        ]
+
+        if len(clues) < 3:
+            raise ValueError(f"[ERROR] Not enough clue text for role {role!r}")
+
+        clues = random.sample(clues, 3)
+
+        for player in clients:
+            send_json(player,
+                      {"type": "tiebreaker_start",
                        "seconds": 60,
                        "clues": clues, })
 
         deadline = time.monotonic() + 60
+        offline_since = None
 
-        while time.monotonic() < deadline:
-            try:
-                disconnected = disconnects.get_nowait()
-                winner = (clients[1] if disconnected == clients[0] 
-                          else clients[0])
-                return winner
-            except queue.Empty:
-                pass
+        while True:
+            # Both players guess simultaneously; hold round if disconnect
+            offline_players = [player for player in clients if not player.online]
 
-            for client in clients:
+            if offline_players:
+                if offline_since is None:
+                    offline_since = time.monotonic()
+
+                if time.monotonic() - offline_since >= 60:
+                    disconnected = offline_players[0]
+                    return clients[1] if disconnected == clients[0] else clients[0]
+
+                time.sleep(0.05)
+                continue
+
+            if offline_since is not None:
+                deadline += time.monotonic() - offline_since
+                offline_since = None
+
+            if time.monotonic() >= deadline:
+                break
+
+            for player in clients:
                 try:
-                    message = inboxes[client].get_nowait()
+                    message = player.inbox.get_nowait()
                 except queue.Empty:
                     continue
 
-                if message is None:
-                    winner = clients[1] if client == clients[0] else clients[0]
-                    return winner
+                if message.get("type") != "guess":
+                    continue
 
-                if message.get("type") == "guess":
-                    guess = str(message.get("guess", "")).strip()
-                    if guess.casefold() == role.casefold():
-                        return client
+                guess = str(message.get("guess", "")).strip()
+                if guess.casefold() == role.casefold():
+                    return player
 
-            # Run another round after 60 seconds and brief sleep
+            # Play next round after brief sleep if no correct guess
             time.sleep(0.05)
 
 
-def play_round(guesser, informer, role, inboxes, disconnects):
+def play_round(guesser, informer, role, inboxes):
     """Play round.
 
     Assign roles to players, keep time, determine correctness.
@@ -357,12 +539,14 @@ def play_round(guesser, informer, role, inboxes, disconnects):
 
     while True:
         # Get Guesser's guess
-        message, disconnected_client = wait_for_message(inboxes[guesser],
-                                                        deadline,
-                                                        disconnects)
+        status, message = wait_for_message(guesser, deadline, (guesser, informer))
 
-        if disconnected_client:
-            return "disconnected", disconnected_client
+        if status == "expired":
+            return "disconnected", message
+
+        if status == "timeout":
+            result = "timeout"
+            break
 
         if message is None:
             result = "timeout"
@@ -394,12 +578,14 @@ def play_round(guesser, informer, role, inboxes, disconnects):
                    "question": question_id,
                    "text": question["text"], })
 
-        reply, disconnected_client = wait_for_message(inboxes[informer],
-                                                      deadline,
-                                                      disconnects)
+        status, reply = wait_for_message(informer, deadline, (guesser, informer))
 
-        if disconnected_client:
-            return "disconnected", disconnected_client
+        if status == "expired":
+            return "disconnected", reply
+
+        if status == "timeout":
+            result = "timeout"
+            break
 
         if reply is None:
             result = "timeout"
@@ -434,14 +620,13 @@ def handle_client(clients):
     roles for 5 rounds.
     """
     roles = random.sample(list(ROLES.keys()), k=5)
-    inboxes = {client: queue.Queue() for client in clients}
-    disconnects = queue.Queue()
+    inboxes = {player: player.inbox for player in clients}
     scores = {clients[0]: 0, clients[1]: 0}
 
-    for client in clients:
+    for player in clients:
         threading.Thread(
             target=receive_json,
-            args=(client, inboxes[client], disconnects),
+            args=(player, player.socket),
             daemon=True
         ).start()
 
@@ -452,8 +637,7 @@ def handle_client(clients):
             result, disconnected_client = play_round(guesser,
                                                      informer,
                                                      role,
-                                                     inboxes,
-                                                     disconnects)
+                                                     inboxes)
 
             # Handle win conditions and scoring
             if result == "disconnected":
@@ -486,7 +670,7 @@ def handle_client(clients):
         elif score2 > score1:
             winner = clients[1]
         else:
-            winner = play_tiebreaker(clients, inboxes, disconnects)
+            winner = play_tiebreaker(clients)
 
         for client in clients:
             send_json(client,
@@ -500,35 +684,101 @@ def handle_client(clients):
         pass
     finally:
         for client in clients:
-            try:
-                client.close()
-            except OSError:
-                pass
+            with client.changed:
+                client.game_active = False
+                client_socket = client.socket
+                client.changed.notify_all()
+
+            if client_socket is not None:
+                try:
+                    client_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    client_socket.close()
+                except OSError:
+                    pass
 
 
 def accept_client_connections(server_socket):
     """Set up client connects and threads."""
-    while True:
-        clients = []
-        try:
-            while len(clients) < 2:
-                client_socket, client_address = server_socket.accept()
-                send_locks[client_socket] = threading.Lock()
-                clients.append(client_socket)
-                print(f"[LOBBY JOIN] Client {client_address}"
-                      f"has joined the lobby")
+    lobby = []
 
-            threading.Thread(
-                target=handle_client,
-                args=(clients,),
-                daemon=True
-            ).start()
+    while True:
+        try:
+            client_socket, client_address = server_socket.accept()
+
+            try:
+                handshake = receive_handshake(client_socket)
+                token = handshake.get("token")
+
+                if token:
+                    with active_sessions_lock:
+                        player = active_sessions.get(token)
+
+                    if player is None:
+                        reject_client(
+                            client_socket,
+                            "invalid_token",
+                            "[ERROR] Session not found; start a new session"
+                        )
+                        continue
+
+                    if not reconnect_is_allowed(player):
+                        reject_client(
+                            client_socket,
+                            "reconnect_denied",
+                            "[ERROR] This session cannot be reconnected"
+                        )
+                        continue
+
+                    try:
+                        attach_socket(player, client_socket)
+                    except ConnectionError:
+                        reject_client(
+                            client_socket,
+                            "reconnect_denied",
+                            "[ERROR] This session already has an active connection"
+                        )
+                        continue
+
+                    send_json(player, 
+                              {"type": "welcome", "token": player.token})
+                    start_player_reader(player, client_socket)
+                    continue
+
+                player = ClientSession(socket=client_socket)
+
+                with active_sessions_lock:
+                    active_sessions[player.token] = player
+
+                send_json(player, 
+                          {"type": "welcome", "token": player.token})
+
+                lobby.append(player)
+                print(f"[LOBBY JOIN] Client connected from {client_address}")
+
+                if len(lobby) == 2:
+                    players = lobby
+                    lobby = []
+                    start_game_for_sessions(players)
+
+            except (OSError, ConnectionError, ValueError, json.JSONDecodeError):
+                try:
+                    client_socket.close()
+                except OSError:
+                    pass
+
         except (OSError, KeyboardInterrupt):
-            for client in clients:
-                client.close()
-                print("[DISCCONNECT] Server shutting down...")
+            for player in lobby:
+                try:
+                    player.socket.close()
+                except (AttributeError, OSError):
+                    pass
+
+            print("[DISCONNECT] Server shutting down.")
             server_socket.close()
-            sys.exit(1)
+            return
 
 
 def start_server():
