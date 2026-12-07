@@ -243,8 +243,12 @@ def set_up_clients(server_ip, server_port):
         # Try to get user input from clients
         try:
             user_input = input("> ").strip()
-        except EOFError:
-            print("\n[ERROR] EOFError, exiting...")
+        except (EOFError, KeyboardInterrupt) as exc:
+            if exc == EOFError:
+                print("\n[ERROR] EOFError, exiting...")
+                break
+
+            print("[DISCONNECT] Disconnected! Rejoin within 60 seconds to continue the game.")
             break
 
         if user_input.lower() == "quit":
