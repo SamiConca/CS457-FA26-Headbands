@@ -321,7 +321,7 @@ def start_player_reader(player, socket):
     ).start()
 
 
-def start_game_for_sessions(players):
+def start_game_for_sessions(players, server_socket):
     """Keep session state for existing players."""
     players[0].opponent = players[1]
     players[1].opponent = players[0]
@@ -332,7 +332,7 @@ def start_game_for_sessions(players):
 
     threading.Thread(
         target=handle_client,
-        args=(players.copy(), ),
+        args=(players.copy(), server_socket, ),
         daemon=True,
     ).start()
 
@@ -623,7 +623,7 @@ def play_round(guesser, informer, role, inboxes):
     return result, None
 
 
-def handle_client(clients):
+def handle_client(clients, server_socket):
     """Handle client connections.
 
     Track score, track disconnects,
@@ -710,6 +710,11 @@ def handle_client(clients):
                 except OSError:
                     pass
 
+        print("[GAME OVER] The game is over! Sever shutting down...")
+        print("Use CTL+C to exit the game terminal.")
+        server_socket.close()
+        return
+
 
 def accept_client_connections(server_socket):
     """Set up client connects and threads."""
@@ -773,7 +778,7 @@ def accept_client_connections(server_socket):
                 if len(lobby) == 2:
                     players = lobby
                     lobby = []
-                    start_game_for_sessions(players)
+                    start_game_for_sessions(players, server_socket)
 
             except (OSError, ConnectionError,
                     ValueError, json.JSONDecodeError):
@@ -789,7 +794,6 @@ def accept_client_connections(server_socket):
                 except (AttributeError, OSError):
                     pass
 
-            print("[DISCONNECT] Server shutting down.")
             server_socket.close()
             return
 

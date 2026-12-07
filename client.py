@@ -45,6 +45,7 @@ TOKEN_FILE = ""
 socket_lock = threading.Lock()
 current_socket = None
 session_token = None
+game_finished = threading.Event()
 
 
 class FreshSessionRequiredError(Exception):
@@ -139,19 +140,25 @@ def receive_json(server_ip, server_port):
 
     retry_started = None
 
-    while True:
+    while not game_finished.is_set():
         try:
-            socket, buffer = connection_handshake(server_ip, server_port)
+            sock, buffer = connection_handshake(server_ip, server_port)
             retry_started = None
             print("[CONNECTED] Session joined")
 
-            while True:
+            while not game_finished.is_set():
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     if line.strip():
                         process_message(json.loads(line.decode("utf-8")))
 
-                data = socket.recv(4096)
+                        if game_finished.is_set():
+                            break
+
+                if game_finished.is_set():
+                    break
+
+                data = sock.recv(4096)
                 if not data:
                     raise ConnectionError("[ERROR] Server disconnected")
                 buffer += data
@@ -159,6 +166,9 @@ def receive_json(server_ip, server_port):
         except FreshSessionRequiredError:
             continue
         except (OSError, ConnectionError, ValueError, json.JSONDecodeError):
+            if game_finished.is_set():
+                break
+
             with socket_lock:
                 old_socket = current_socket
                 current_socket = None
@@ -180,6 +190,17 @@ def receive_json(server_ip, server_port):
             print("[DISCONNECTED] Retrying; "
                   "reconnection window is 60 seconds...")
             time.sleep(1)
+
+    with socket_lock:
+        old_socket = current_socket
+        current_socket = None
+
+    if old_socket is not None:
+        try:
+            old_socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        old_socket.close()
 
 
 def process_message(message):
@@ -221,7 +242,8 @@ def process_message(message):
     elif type == "game_over":
         print(f"[GAME OVER] {message['message']}.")
         print(f"[FINAL SCORE] Your score: {message['score']}")
-        return
+        print("Type 'quit' or use CTL+C to exit the game terminal.")
+        game_finished.set()
     elif type == "opponent_disconnected":
         seconds = message.get("grace_seconds", 60)
         print(f"\n[DISCONNECTED] The other client disconnected. "
@@ -256,7 +278,7 @@ def set_up_clients(server_ip, server_port):
                 break
 
             print("[DISCONNECT] Disconnected! "
-                  "Rejoin within 60 seconds to continue the game.")
+                "Rejoin within 60 seconds to continue the game.")
             break
 
         if user_input.lower() == "quit":
@@ -278,13 +300,13 @@ def set_up_clients(server_ip, server_port):
                                     "answer": value.lower(), })
             else:
                 print("[ERROR] Invalid command. "
-                      "Please use 'ask <question-id> or "
-                      "'guess <role>' if you are Guesser, "
-                      "'answer <yes/no>' if you are Informer, "
-                      "or 'quit' to exit the game.")
+                    "Please use 'ask <question-id> or "
+                    "'guess <role>' if you are Guesser, "
+                    "'answer <yes/no>' if you are Informer, "
+                    "or 'quit' to exit the game.")
         except (OSError, ConnectionError):
             print("[DISCONNECTED] Attempting to reconnect; "
-                  "retrying for 60 seconds...")
+                "retrying for 60 seconds...")
             time.sleep(1)
 
 
