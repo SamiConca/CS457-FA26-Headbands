@@ -12,7 +12,8 @@ import sys
 import threading
 import time
 
-help_script = """Input format: 'python client.py -i <host name> -p <port num> -t <token path>'
+help_script = """Input format: 'python client.py -i <host name>
+-p <port num> -t <token path>'
 
 -i <host name>: name of host for server (e.g. server.smith.edu)
 
@@ -46,8 +47,9 @@ current_socket = None
 session_token = None
 
 
-class FreshSessionRequired(Exception):
+class FreshSessionRequiredError(Exception):
     """Indicate new session is needed."""
+
     pass
 
 
@@ -74,14 +76,15 @@ def connection_handshake(server_ip, server_port):
 
     try:
         client_socket.connect((server_ip, server_port))
-        send_json(client_socket, 
+        send_json(client_socket,
                   {"type": "handshake", "token": session_token})
 
         buffer = b""
         while b"\n" not in buffer:
             data = client_socket.recv(4096)
             if not data:
-                raise ConnectionError("[ERROR] Server disconnected during handshake")
+                raise ConnectionError("[ERROR] Server "
+                                      "disconnected during handshake")
             buffer += data
 
         line, remainder = buffer.split(b"\n", 1)
@@ -95,8 +98,9 @@ def connection_handshake(server_ip, server_port):
                         f.write("")
                 except OSError:
                     pass
-                raise FreshSessionRequired(response.get("message", ""))
-            raise ConnectionError(response.get("message", "Handshake rejected"))
+                raise FreshSessionRequiredError(response.get("message", ""))
+            raise ConnectionError(response.get("message",
+                                               "Handshake rejected"))
 
         if response.get("type") != "welcome" or not response.get("token"):
             raise ValueError("[ERROR] Invalid welcome message from server")
@@ -115,6 +119,7 @@ def connection_handshake(server_ip, server_port):
 
 
 def use_current_socket(data):
+    """Make sure current socket is being used."""
     with socket_lock:
         socket = current_socket
         if socket is None:
@@ -151,7 +156,7 @@ def receive_json(server_ip, server_port):
                     raise ConnectionError("[ERROR] Server disconnected")
                 buffer += data
 
-        except FreshSessionRequired:
+        except FreshSessionRequiredError:
             continue
         except (OSError, ConnectionError, ValueError, json.JSONDecodeError):
             with socket_lock:
@@ -168,10 +173,12 @@ def receive_json(server_ip, server_port):
                 retry_started = time.monotonic()
 
             if time.monotonic() - retry_started >= 60:
-                print("[ERROR] Reconnect window expired. Start the client again.")
+                print("[ERROR] Reconnect window expired. "
+                      "Type 'quit' and start the client again.")
                 return
 
-            print("[DISCONNECTED] Retrying; reconnection window is 60 seconds...")
+            print("[DISCONNECTED] Retrying; "
+                  "reconnection window is 60 seconds...")
             time.sleep(1)
 
 
@@ -198,29 +205,29 @@ def process_message(message):
         print(f"[GUESS] {message['result']}")
     elif type == "score_update":
         print(f"[SCORE UPDATE] Your current score "
-                f"is: {message['score']}")
+              f"is: {message['score']}")
     elif type == "round_over":
         print(f"[ROUND OVER] The round is over. "
-                f"The Guesser was a {message['role']} "
-                f"and the result was {message['result']}.")
+              f"The Guesser was a {message['role']} "
+              f"and the result was {message['result']}.")
     elif type == "tiebreaker_start":
         print("\n[DRAW] Guess the server's role.")
         print("Clues:")
         for clue in message["clues"]:
             print(f" - {clue}")
         print("You have 60 seconds; "
-                "if neither player guesses correctly, "
-                "the server picks another role.")
+              "if neither player guesses correctly, "
+              "the server picks another role.")
     elif type == "game_over":
         print(f"[GAME OVER] {message['message']}.")
         print(f"[FINAL SCORE] Your score: {message['score']}")
         return
     elif type == "opponent_disconnected":
         seconds = message.get("grace_seconds", 60)
-        print(f"\n[DISCONNECTED] The other client disconnected."
+        print(f"\n[DISCONNECTED] The other client disconnected. "
               f"Waiting up to {seconds} seconds for reconnection")
     elif type == "opponent_reconnected":
-        print(f"\n[RECONNECTED] The other client reconnected; game resumed.")
+        print("\n[RECONNECTED] The other client reconnected; game resumed.")
     elif type == "error":
         print(f"[ERROR] {message['message']}")
 
@@ -248,7 +255,8 @@ def set_up_clients(server_ip, server_port):
                 print("\n[ERROR] EOFError, exiting...")
                 break
 
-            print("[DISCONNECT] Disconnected! Rejoin within 60 seconds to continue the game.")
+            print("[DISCONNECT] Disconnected! "
+                  "Rejoin within 60 seconds to continue the game.")
             break
 
         if user_input.lower() == "quit":
@@ -266,15 +274,17 @@ def set_up_clients(server_ip, server_port):
             elif command == "guess" and value:
                 use_current_socket({"type": "guess", "guess": value, })
             elif command == "answer" and value.lower() in ("yes", "no"):
-                use_current_socket({"type": "answer", "answer": value.lower(), })
+                use_current_socket({"type": "answer",
+                                    "answer": value.lower(), })
             else:
                 print("[ERROR] Invalid command. "
-                    "Please use 'ask <question-id> or "
-                    "'guess <role>' if you are Guesser, "
-                    "'answer <yes/no>' if you are Informer, "
-                    "or 'quit' to exit the game.")
+                      "Please use 'ask <question-id> or "
+                      "'guess <role>' if you are Guesser, "
+                      "'answer <yes/no>' if you are Informer, "
+                      "or 'quit' to exit the game.")
         except (OSError, ConnectionError):
-            print("[DISCONNECTED] Attempting to reconnect; retrying for 60 seconds...")
+            print("[DISCONNECTED] Attempting to reconnect; "
+                  "retrying for 60 seconds...")
             time.sleep(1)
 
 
@@ -301,7 +311,7 @@ def connect_to_server():
     except socket.gaierror:
         print(f"[ERROR] Unable to resolve DNS hostname '{sys.argv[2]}'.")
         print("Please check your CISCO router "
-                "DNS configuration or spelling")
+              "DNS configuration or spelling")
         sys.exit(1)
 
     try:

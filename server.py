@@ -231,7 +231,8 @@ active_sessions_lock = threading.Lock()
 
 @dataclass(eq=False)
 class ClientSession:
-    """Class to represent a current client session.:"""
+    """Class to represent a current client session."""
+
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     socket: object = None
     lock: object = field(default_factory=threading.Lock)
@@ -239,7 +240,7 @@ class ClientSession:
     online: bool = True
     disconnect_time: float = None
     changed: object = field(default_factory=threading.Condition)
-    game_active: bool = False 
+    game_active: bool = False
     opponent: object = None
 
 
@@ -250,7 +251,8 @@ def receive_handshake(socket, max_bytes=8192):
     while len(data) < max_bytes:
         chunk = socket.recv(1)
         if not chunk:
-            raise ConnectionError("[ERROR] Client disconnected before handshake.")
+            raise ConnectionError("[ERROR] Client "
+                                  "disconnected before handshake.")
         if chunk == b"\n":
             break
         data.extend(chunk)
@@ -304,21 +306,23 @@ def attach_socket(player, new_socket):
 
             if opponent is not None:
                 try:
-                    send_json(opponent, 
-                                {"type": "opponent_reconnected", })
+                    send_json(opponent,
+                              {"type": "opponent_reconnected", })
                 except (OSError, ConnectionError):
                     pass
 
 
 def start_player_reader(player, socket):
+    """Start current player thread."""
     threading.Thread(
         target=receive_json,
         args=(player, socket),
-        daemon=True, 
+        daemon=True,
     ).start()
 
 
 def start_game_for_sessions(players):
+    """Keep session state for existing players."""
     players[0].opponent = players[1]
     players[1].opponent = players[0]
 
@@ -329,11 +333,12 @@ def start_game_for_sessions(players):
     threading.Thread(
         target=handle_client,
         args=(players.copy(), ),
-        daemon=True, 
+        daemon=True,
     ).start()
 
 
 def reject_client(client_socket, code, message):
+    """Reject client for various errors."""
     try:
         client_socket.sendall(
             json.dumps({
@@ -349,6 +354,7 @@ def reject_client(client_socket, code, message):
             client_socket.close()
         except OSError:
             pass
+
 
 def send_json(player, data):
     """Send NDJSON data to client with locking for multithreads."""
@@ -379,7 +385,7 @@ def receive_json(player, socket):
         pass
     finally:
         opponent = None
-        disconnected = False 
+        disconnected = False
 
         with player.changed:
             if player.socket is socket:
@@ -394,9 +400,9 @@ def receive_json(player, socket):
 
             if opponent is not None:
                 try:
-                    send_json(opponent, 
+                    send_json(opponent,
                               {"type": "opponent_disconnected",
-                              "grace_period": 60, })
+                               "grace_period": 60, })
                 except (OSError, ConnectionError):
                     pass
 
@@ -417,7 +423,8 @@ def wait_for_message(player, deadline, players):
                 offline.append((participant, disconnected_at))
 
         for participant, disconnected_at in offline:
-            since = disconnected_at if disconnected_at is not None else time.monotonic()
+            since = (disconnected_at if disconnected_at
+                     is not None else time.monotonic())
             if time.monotonic() - since >= 60:
                 return "expired", participant
 
@@ -443,9 +450,7 @@ def wait_for_message(player, deadline, players):
 
 
 def play_tiebreaker(clients):
-    """Play tiebreaker round where 
-    clients guess server role from three clues.
-    """
+    """Play tiebreaker round where clients guess server role."""
     while True:
         # Choose random role and pick three random clues
         role = random.choice(list(ROLES.keys()))
@@ -478,7 +483,8 @@ def play_tiebreaker(clients):
 
         while True:
             # Both players guess simultaneously; hold round if disconnect
-            offline_players = [player for player in clients if not player.online]
+            offline_players = [player for player
+                               in clients if not player.online]
 
             if offline_players:
                 if offline_since is None:
@@ -486,7 +492,8 @@ def play_tiebreaker(clients):
 
                 if time.monotonic() - offline_since >= 60:
                     disconnected = offline_players[0]
-                    return clients[1] if disconnected == clients[0] else clients[0]
+                    return (clients[1] if
+                            disconnected == clients[0] else clients[0])
 
                 time.sleep(0.05)
                 continue
@@ -539,7 +546,9 @@ def play_round(guesser, informer, role, inboxes):
 
     while True:
         # Get Guesser's guess
-        status, message = wait_for_message(guesser, deadline, (guesser, informer))
+        status, message = wait_for_message(guesser,
+                                           deadline,
+                                           (guesser, informer))
 
         if status == "expired":
             return "disconnected", message
@@ -578,7 +587,9 @@ def play_round(guesser, informer, role, inboxes):
                    "question": question_id,
                    "text": question["text"], })
 
-        status, reply = wait_for_message(informer, deadline, (guesser, informer))
+        status, reply = wait_for_message(informer,
+                                         deadline,
+                                         (guesser, informer))
 
         if status == "expired":
             return "disconnected", reply
@@ -738,11 +749,12 @@ def accept_client_connections(server_socket):
                         reject_client(
                             client_socket,
                             "reconnect_denied",
-                            "[ERROR] This session already has an active connection"
+                            ("[ERROR] This session already "
+                             "has an active connection")
                         )
                         continue
 
-                    send_json(player, 
+                    send_json(player,
                               {"type": "welcome", "token": player.token})
                     start_player_reader(player, client_socket)
                     continue
@@ -752,7 +764,7 @@ def accept_client_connections(server_socket):
                 with active_sessions_lock:
                     active_sessions[player.token] = player
 
-                send_json(player, 
+                send_json(player,
                           {"type": "welcome", "token": player.token})
 
                 lobby.append(player)
@@ -763,7 +775,8 @@ def accept_client_connections(server_socket):
                     lobby = []
                     start_game_for_sessions(players)
 
-            except (OSError, ConnectionError, ValueError, json.JSONDecodeError):
+            except (OSError, ConnectionError,
+                    ValueError, json.JSONDecodeError):
                 try:
                     client_socket.close()
                 except OSError:
