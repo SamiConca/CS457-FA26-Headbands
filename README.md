@@ -38,7 +38,7 @@ For the client, in the CLI:
 python client.py -i [server-name] -p [port-number] -t [token-file-name]
 ```
 
-Note that the token file must be unique for each client (e.g. player1.token and player2.token). The token file for clients will be generated automatically; you do not have to use an existing file. 
+**Note that the token file must be unique for each client (e.g. player1.token and player2.token).** The token file for clients will be generated automatically; you do not have to use an existing file. 
 
 Both clients can be quit by typing "quit" or using CTL+C, and the server can be shut down by using CTL+C.
 
