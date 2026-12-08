@@ -4,6 +4,8 @@ This is the final project for CSU CS 457 (FA26): Computer Networks and the Inter
 
 This project is a two-player terminal based version of the game Headbands (a.k.a. Hedbanz). Emphasis is placed upon game design, functional client communication, network resilience, and state maintenance. 
 
+For a video walkthrough of this game, download sprint_5_video_walkthrough.mp4 in /docs.
+
 ### Requirements
 
 This game requires two clients and one server, as well as access to a command line.
